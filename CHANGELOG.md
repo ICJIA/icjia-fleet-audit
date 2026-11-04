@@ -10,6 +10,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > tooling — run it from the GitHub repository, not from npm. Releases are still
 > tagged in git and documented below; they are no longer published to npm.
 
+## [1.71.0] — 2026-11-04
+
+### Fixed — a fleet run no longer stalls silently on the audit server's rate limit
+
+On 2026-11-04 the first full run since August stalled for about 40 minutes
+with nothing in its transcript. Three things combined:
+
+1. **The scoring stages scored the excluded archive.** v1.69.0 took the
+   archive out of the published audit (`excluded: true`), but Stages 3.5
+   (`audits`) and 3.6 (`site-audit`) built their site list without reading
+   the flag. The archive alone sent about 2,750 requests (1,816 documents and
+   929 pages) whose results the rollup then discarded.
+2. **The waits were invisible.** Rate-limit backoffs were logged only to
+   `/tmp/filecap-audit-<site>.log`. The main transcript stopped for 25 minutes
+   and looked exactly like a hang.
+3. **Waiting had no practical ceiling.** One request could be told to wait 12
+   times at up to 15 minutes each, which is 3 hours for a single site.
+
+Changes:
+
+- **Excluded sites are no longer scored.** Both scoring stages now take their
+  list from `scoring_sites`, which leaves out `excluded: true` entries and
+  says so: `[fleet-auto]   - skipping archive-prod: excluded (<reason>)`.
+  The scan still runs, so the roster entry and scan cache stay intact as
+  v1.69.0 intended. Removing the flag brings the site back on the next run.
+- **Rate-limit waits appear in the main transcript as they happen**:
+  `[fleet-auto]     intranet-api-prod: [audits] HTTP 429 … backing off 900000ms (15.0 min)`.
+  The full output still goes to the per-site log. ✓ or WARN is still decided
+  by the command's own exit status (`PIPESTATUS[0]`), not by the pipe's.
+  Every backoff line now gives the wait in minutes as well as milliseconds.
+- **Per-site wait budget.** `FILECAP_MAX_THROTTLE_WAIT_MIN` defaults to
+  **20** (`0` means no cap). Each `audits` or `site-audit` run for one site
+  may spend at most that much wall-clock time parked on 429s. Concurrent
+  waits are counted once, so two workers waiting out the same 15-minute
+  window count 15 minutes, not 30.
+  - Once the budget is spent, the run logs `rate-limit wait budget exhausted`
+    and stops calling the server.
+  - Unasked documents are recorded as `audit.skipped: "rate-limit-budget"`,
+    which every report renders as pending, never as an error. Unasked pages
+    are left unscored.
+  - Nothing deferred is cached, so the next run asks for exactly those items.
+  - The summary line counts them: `N deferred (rate-limit budget)`.
+  - New in `src/audits/retrying-fetcher.js`: `ThrottleBudgetError`,
+    `isThrottleBudgetError`, `formatWait`, `throttleBudgetFromEnv`.
+
+The underlying cause was on the server: audit.icjia.app counted answers it
+served from stored reports against the privileged 5,000/hour budget. About
+5,000 requests, almost all served from storage with only 87 real analyses,
+used up the hour in ten minutes. That is fixed in file-accessibility-audit
+**v1.167.0** (deployed 2026-11-04), which also publishes `privileged_window`
+on `/status`. The client changes above keep a future throttle bounded and
+visible whatever its cause.
+
+### Tests
+
+1,843 (was 1,835). New: the wait budget (exhausting it, deferring without an
+HTTP call once spent, overlapping waits counted once, unbounded by default,
+minutes in the log line, the env parsing), a deferred document recorded as
+pending and kept out of the cache, and `scoring-stages-probe.sh`. The probe
+runs the real `audit-fleet-auto.sh` against a stub `filecap`. It fails on the
+v1.70.0 script on three counts (excluded site scored, no skip notice, backoff
+not surfaced) and passes now.
+
 ## [1.70.0] — 2026-08-28
 
 ### Changed — the file date leads every table as "Last updated"

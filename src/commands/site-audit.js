@@ -13,7 +13,11 @@ import path from "node:path";
 import os from "node:os";
 import { loadAuditCache, saveAuditCache, isCacheEntryFresh } from "../audits/cache.js";
 import { fetchPageAuditScore } from "../audits/page-scorer.js";
-import { createRetryingJsonFetcher } from "../audits/retrying-fetcher.js";
+import {
+  createRetryingJsonFetcher,
+  isThrottleBudgetError,
+  throttleBudgetFromEnv,
+} from "../audits/retrying-fetcher.js";
 import { createLimiter } from "../util/concurrency.js";
 import { resolveSitePageSet } from "../site-audit/page-set.js";
 import { parseCmsPageList } from "../report/pages.js";
@@ -29,7 +33,14 @@ const DEFAULT_SITES_FILE = path.join(os.homedir(), ".filecap", "sites.json");
 const DEFAULT_AUDITS_BASE = path.join(os.homedir(), "filecap-audits");
 
 function defaultJsonFetcher(log) {
-  return createRetryingJsonFetcher({ maxRetries: 6, baseDelayMs: 2000, maxDelayMs: 60000, log });
+  // v1.71.0 — same per-run 429 wait budget as `filecap audits`.
+  return createRetryingJsonFetcher({
+    maxRetries: 6,
+    baseDelayMs: 2000,
+    maxDelayMs: 60000,
+    log,
+    maxTotalThrottleMs: throttleBudgetFromEnv(),
+  });
 }
 
 function loadSiteEntry(sitesFile, siteName) {
@@ -173,6 +184,9 @@ export async function runSiteAudit({
   log(`[site-audit] ${siteName}: ${cachedResults.size} cached, ${fetchNow.length} to fetch, ${capped} capped`);
 
   let errored = 0;
+  // v1.71.0 — pages not asked because the 429 wait budget ran out. Not
+  // errors: they stay unscored and the next run asks again.
+  let deferred = 0;
   const fetched = new Map();
   const limit = createLimiter(concurrency);
   await Promise.all(
@@ -192,6 +206,10 @@ export async function runSiteAudit({
           cache[url] = stored;
           fetched.set(url, stored);
         } catch (err) {
+          if (isThrottleBudgetError(err)) {
+            deferred++;
+            return;
+          }
           errored++;
           log(`[site-audit] ${siteName} WARN ${url}: ${err?.message ?? err}`);
         }
@@ -233,7 +251,11 @@ export async function runSiteAudit({
     aggregate, issueKeys, issueKeysByPage, prior, sitemapCoverage,
   });
   writeSidecar(sidecarPath, sidecar);
-  log(`[site-audit] ${siteName}: score ${aggregate.score ?? "n/a"} (${aggregate.grade ?? "—"}), ${scoredPages.length}/${pageSet.length} pages → ${sidecarPath}`);
+  log(
+    `[site-audit] ${siteName}: score ${aggregate.score ?? "n/a"} (${aggregate.grade ?? "—"}), ${scoredPages.length}/${pageSet.length} pages` +
+      (deferred > 0 ? `, ${deferred} deferred (rate-limit budget)` : "") +
+      ` → ${sidecarPath}`,
+  );
 
-  return { siteName, scored: scoredPages.length, errored, capped, score: aggregate.score, grade: aggregate.grade, sidecarPath };
+  return { siteName, scored: scoredPages.length, errored, deferred, capped, score: aggregate.score, grade: aggregate.grade, sidecarPath };
 }

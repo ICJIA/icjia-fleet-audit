@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { createRetryingJsonFetcher } from "../src/audits/retrying-fetcher.js";
+import {
+  createRetryingJsonFetcher,
+  isThrottleBudgetError,
+  throttleBudgetFromEnv,
+} from "../src/audits/retrying-fetcher.js";
 
 // 1.34.0: audit.icjia.app enforces a 100-req/min per-IP limit. When a fleet
 // run scores a big batch of cold (never-cached) PDFs it blows past that
@@ -349,5 +353,120 @@ describe("Retry-After honors the server's window (v1.41.0)", () => {
 
     await fetcher("https://audit.icjia.app/api/audit-url", {});
     expect(sleeps).toEqual([300000]);
+  });
+});
+
+// v1.71.0 — per-run 429 wait budget. On 2026-11-04 one site's run sat in
+// 15-minute Retry-After waits (up to 12 per request) with nothing in the
+// main transcript; the budget bounds that and defers the rest to next run.
+describe("createRetryingJsonFetcher — 429 wait budget (v1.71.0)", () => {
+  function clockedSleep(clock) {
+    return (ms) => {
+      clock.t += ms;
+    };
+  }
+
+  it("waits within the budget, then fails fast with ThrottleBudgetError", async () => {
+    const clock = { t: 0 };
+    let calls = 0;
+    const fetcher = createRetryingJsonFetcher({
+      fetchImpl: async () => {
+        calls++;
+        return resp({ status: 429, statusText: "Too Many Requests", retryAfter: "900" });
+      },
+      sleep: clockedSleep(clock),
+      now: () => clock.t,
+      maxTotalThrottleMs: 20 * 60 * 1000,
+    });
+    const err = await fetcher("https://audit.icjia.app/api/audit-url").catch((e) => e);
+    expect(isThrottleBudgetError(err)).toBe(true);
+    // One 15-minute wait fits in 20; the second would not.
+    expect(calls).toBe(2);
+    expect(fetcher.stats.throttleWallMs).toBe(15 * 60 * 1000);
+    expect(fetcher.stats.budgetExhausted).toBe(true);
+  });
+
+  it("after the budget is spent, later requests are deferred without an HTTP call", async () => {
+    const clock = { t: 0 };
+    let calls = 0;
+    const fetcher = createRetryingJsonFetcher({
+      fetchImpl: async () => {
+        calls++;
+        return resp({ status: 429, retryAfter: "900" });
+      },
+      sleep: clockedSleep(clock),
+      now: () => clock.t,
+      maxTotalThrottleMs: 60 * 1000,
+    });
+    await fetcher("https://a/1").catch(() => {});
+    const before = calls;
+    const err = await fetcher("https://a/2").catch((e) => e);
+    expect(isThrottleBudgetError(err)).toBe(true);
+    expect(calls).toBe(before);
+  });
+
+  it("counts overlapping waits from concurrent requests once (wall-clock, not sum)", async () => {
+    const clock = { t: 0 };
+    const queue = [
+      resp({ status: 429, retryAfter: "900" }),
+      resp({ status: 429, retryAfter: "900" }),
+      resp({ ok: true, status: 200, json: { a: 1 } }),
+      resp({ ok: true, status: 200, json: { b: 2 } }),
+    ];
+    const sleeps = [];
+    const fetcher = createRetryingJsonFetcher({
+      fetchImpl: async () => queue.shift(),
+      // Both workers start their 15-minute wait at t=0; the clock only moves
+      // once both have registered, as it would with real concurrency.
+      sleep: (ms) =>
+        new Promise((r) => {
+          sleeps.push(ms);
+          setTimeout(r, 0);
+        }),
+      now: () => clock.t,
+      maxTotalThrottleMs: 20 * 60 * 1000,
+    });
+    const out = await Promise.all([fetcher("https://a/1"), fetcher("https://a/2")]);
+    expect(out).toEqual([{ a: 1 }, { b: 2 }]);
+    expect(sleeps).toEqual([900000, 900000]);
+    expect(fetcher.stats.throttleWallMs).toBe(15 * 60 * 1000);
+    expect(fetcher.stats.budgetExhausted).toBe(false);
+  });
+
+  it("is unbounded by default (module default unchanged)", async () => {
+    const clock = { t: 0 };
+    const seq = [
+      resp({ status: 429, retryAfter: "900" }),
+      resp({ status: 429, retryAfter: "900" }),
+      resp({ status: 429, retryAfter: "900" }),
+      resp({ ok: true, status: 200, json: { ok: true } }),
+    ];
+    const fetcher = createRetryingJsonFetcher({
+      fetchImpl: async () => seq.shift(),
+      sleep: clockedSleep(clock),
+      now: () => clock.t,
+    });
+    expect(await fetcher("https://a/1")).toEqual({ ok: true });
+  });
+
+  it("logs waits in minutes as well as ms", async () => {
+    const logs = [];
+    const seq = [resp({ status: 429, retryAfter: "900" }), resp({ ok: true, status: 200, json: {} })];
+    const fetcher = createRetryingJsonFetcher({
+      fetchImpl: async () => seq.shift(),
+      sleep: () => {},
+      log: (l) => logs.push(l),
+    });
+    await fetcher("https://a/1");
+    expect(logs[0]).toContain("backing off 900000ms (15.0 min)");
+  });
+});
+
+describe("throttleBudgetFromEnv", () => {
+  it("defaults to 20 minutes, honours the env var, and treats 0 as no cap", () => {
+    expect(throttleBudgetFromEnv({})).toBe(20 * 60000);
+    expect(throttleBudgetFromEnv({ FILECAP_MAX_THROTTLE_WAIT_MIN: "45" })).toBe(45 * 60000);
+    expect(throttleBudgetFromEnv({ FILECAP_MAX_THROTTLE_WAIT_MIN: "0" })).toBe(Infinity);
+    expect(throttleBudgetFromEnv({ FILECAP_MAX_THROTTLE_WAIT_MIN: "abc" })).toBe(20 * 60000);
   });
 });

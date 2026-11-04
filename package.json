@@ -1,6 +1,6 @@
 {
   "name": "@icjia/filecap",
-  "version": "1.70.0",
+  "version": "1.71.0",
   "description": "ICJIA Fleet Audit — pipeline that builds and publishes the fleet.icjia.app accessibility-audit web app",
   "keywords": [
     "accessibility",

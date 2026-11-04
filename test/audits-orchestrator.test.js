@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runAudits } from "../src/commands/audits.js";
+import { ThrottleBudgetError } from "../src/audits/retrying-fetcher.js";
 
 // 1.9.0: the audits orchestrator walks an inventory NDJSON, scores every
 // scoreable document (pdf/docx/xlsx/pptx) entry via the score-fetcher (with the local cache short-circuiting
@@ -96,6 +97,38 @@ describe("runAudits", () => {
     expect(records[1].audit.grade).toBe("C");
     expect(records[2].audit.score).toBe(75);
     expect(calls).toHaveLength(2);
+  });
+
+  it("v1.71.0: a document deferred by the rate-limit wait budget is pending, not an error", async () => {
+    writeInventory(invPath, [pdfEntry(), pdfEntry({ sha256: "ddd4444444444444444444444444444444444444444444444444444444444444" })]);
+    let n = 0;
+    const fetcher = async () => {
+      n++;
+      if (n === 1) {
+        return { strict: { score: 80, grade: "B" }, practical: {}, reportUrl: "https://r/x", reportId: "x", reportExpiresAt: "2027-01-01T00:00:00Z", audited: "2026-11-04T00:00:00Z", cached: false };
+      }
+      throw new ThrottleBudgetError("rate-limit wait budget exhausted");
+    };
+    const logs = [];
+    const result = await runAudits({
+      inventoryPath: invPath,
+      outputPath: outPath,
+      cachePath,
+      auditEndpoint: "https://audit.icjia.app/api/audit-url",
+      fetcher,
+      concurrency: 1,
+      skipPages: true,
+      log: (l) => logs.push(l),
+    });
+    const records = readNdjson(outPath);
+    expect(records[1].audit.score).toBe(80);
+    expect(records[2].audit).toEqual({ skipped: "rate-limit-budget" });
+    expect(result.errors).toBe(0);
+    expect(result.deferred).toBe(1);
+    expect(logs.at(-1)).toContain("1 deferred (rate-limit budget)");
+    // Not cached, so the next run asks again.
+    const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    expect(cache["ddd4444444444444444444444444444444444444444444444444444444444444"]).toBeUndefined();
   });
 
   it("skips the HTTP call when the cache has a fresh entry for the sha256", async () => {

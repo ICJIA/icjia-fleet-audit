@@ -24,7 +24,12 @@ import {
 import { isScoreable } from "../scanner/category.js";
 import { fetchAuditScore } from "../audits/score-fetcher.js";
 import { fetchPageAuditScore } from "../audits/page-scorer.js";
-import { createRetryingJsonFetcher, formatThrottleSummary } from "../audits/retrying-fetcher.js";
+import {
+  createRetryingJsonFetcher,
+  formatThrottleSummary,
+  isThrottleBudgetError,
+  throttleBudgetFromEnv,
+} from "../audits/retrying-fetcher.js";
 import { createLogger, writeErrorLog } from "../util/logger.js";
 
 const DEFAULT_AUDIT_ENDPOINT = "https://audit.icjia.app/api/audit-url";
@@ -47,6 +52,9 @@ function defaultJsonFetcher(log) {
     baseDelayMs: 2000,
     maxDelayMs: 60000,
     log,
+    // v1.71.0 — stop waiting on 429s after FILECAP_MAX_THROTTLE_WAIT_MIN
+    // (default 20) minutes of wall-clock; the rest is deferred to next run.
+    maxTotalThrottleMs: throttleBudgetFromEnv(),
   });
 }
 
@@ -201,6 +209,10 @@ export async function runAudits({
 
   let auditedCount = 0;
   let errorCount = 0;
+  // v1.71.0 — documents not asked because the rate-limit wait budget ran
+  // out. Recorded as `audit.skipped`, which every report layer already
+  // renders as pending (blank), never as an error.
+  let deferredCount = 0;
   await mapWithConcurrency(docsToAudit, concurrency, async (recordIdx) => {
     const entry = records[recordIdx];
     try {
@@ -261,6 +273,11 @@ export async function runAudits({
       }
       auditedCount++;
     } catch (err) {
+      if (isThrottleBudgetError(err)) {
+        entry.audit = { skipped: "rate-limit-budget" };
+        deferredCount++;
+        return;
+      }
       entry.audit = { error: err?.message ?? String(err) };
       errorCount++;
       errorLog.error("audit request failed", {
@@ -300,6 +317,7 @@ export async function runAudits({
   let pagesAuditedCount = 0;
   let pagesCachedCount = 0;
   let pagesErrorCount = 0;
+  let pagesDeferredCount = 0;
   let pagesTotalUnique = 0;
   if (!skipPages) {
     const pageCache = loadAuditCache({ cachePath: pageCachePath });
@@ -381,6 +399,12 @@ export async function runAudits({
         urlToResult.set(pageUrl, { ...stored, cached: result.cached });
         pagesAuditedCount++;
       } catch (err) {
+        // v1.71.0 — budget spent: leave the page unscored (no pageAudit),
+        // not errored; the next run asks again.
+        if (isThrottleBudgetError(err)) {
+          pagesDeferredCount++;
+          return;
+        }
         urlToResult.set(pageUrl, { error: err?.message ?? String(err) });
         pagesErrorCount++;
         errorLog.error("page audit request failed", {
@@ -417,8 +441,11 @@ export async function runAudits({
     `[audits] wrote ${records.length} records → ${outputPath} ` +
       // v1.39.0: the count is unconditional — the old ternary printed "0"
       // exactly when EVERYTHING was served from the local cache.
-      `(documents: ${auditedCount} freshly audited, ${errorCount} errors, ${records.filter((r) => r.audit?.cached).length} from cache; ` +
-      `pages: ${pagesTotalUnique} unique, ${pagesAuditedCount} freshly audited, ${pagesCachedCount} cached, ${pagesErrorCount} errors)`,
+      `(documents: ${auditedCount} freshly audited, ${errorCount} errors, ${records.filter((r) => r.audit?.cached).length} from cache` +
+      (deferredCount > 0 ? `, ${deferredCount} deferred (rate-limit budget)` : "") +
+      `; pages: ${pagesTotalUnique} unique, ${pagesAuditedCount} freshly audited, ${pagesCachedCount} cached, ${pagesErrorCount} errors` +
+      (pagesDeferredCount > 0 ? `, ${pagesDeferredCount} deferred (rate-limit budget)` : "") +
+      `)`,
   );
 
   // Throttling is reported LAST and unconditionally when it happened, so a run
@@ -454,6 +481,8 @@ export async function runAudits({
     pagesAudited: pagesAuditedCount,
     pagesCached: pagesCachedCount,
     pagesErrors: pagesErrorCount,
+    deferred: deferredCount,
+    pagesDeferred: pagesDeferredCount,
     throttle: httpFetcher.stats ?? null,
     errorLog: errorLogResult,
     errorRecords: errorLog.records,

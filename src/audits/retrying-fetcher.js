@@ -72,6 +72,43 @@ const DEFAULT_MAX_RETRY_AFTER_MS = 15 * 60 * 1000;
 // without any single entry failing, while still bounding a wedged limiter.
 const DEFAULT_MAX_RATE_LIMIT_WAITS = 12;
 
+// v1.71.0 — total wall-clock a single fetcher (one `audits` or `site-audit`
+// run for one site) may spend parked on 429s before it stops asking.
+// Infinity here keeps the module's own default unchanged; the commands pass
+// a finite budget (FILECAP_MAX_THROTTLE_WAIT_MIN, default 20). Measured as
+// wall-clock — the union of wait intervals — so two workers waiting out the
+// same 15-minute window count 15 minutes, not 30.
+//
+// Why: on 2026-11-04 one site's run sat in 15-minute Retry-After waits with
+// up to 12 per request (3 hours) and nothing in the main transcript said so.
+// Once the budget is spent, every further 429 fails fast with
+// ThrottleBudgetError; callers record those entries as deferred (not
+// errors), and the next run picks them up from where this one stopped.
+export class ThrottleBudgetError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ThrottleBudgetError";
+    this.code = "THROTTLE_BUDGET_EXHAUSTED";
+  }
+}
+
+export function isThrottleBudgetError(err) {
+  return err?.code === "THROTTLE_BUDGET_EXHAUSTED";
+}
+
+/** Human form of a wait, for log lines: "900000ms (15.0 min)". */
+export function formatWait(ms) {
+  return ms >= 60000 ? `${ms}ms (${(ms / 60000).toFixed(1)} min)` : `${ms}ms`;
+}
+
+/** FILECAP_MAX_THROTTLE_WAIT_MIN → ms. Unset/invalid → default; 0 → no cap. */
+export function throttleBudgetFromEnv(env = process.env, defaultMinutes = 20) {
+  const raw = env.FILECAP_MAX_THROTTLE_WAIT_MIN;
+  const n = raw === undefined || raw === "" ? defaultMinutes : Number(raw);
+  if (!Number.isFinite(n) || n < 0) return defaultMinutes * 60000;
+  return n === 0 ? Infinity : n * 60000;
+}
+
 export function createRetryingJsonFetcher({
   fetchImpl = globalThis.fetch,
   maxRetries = 5,
@@ -81,6 +118,8 @@ export function createRetryingJsonFetcher({
   maxRateLimitWaits = DEFAULT_MAX_RATE_LIMIT_WAITS,
   sleep = defaultSleep,
   log = () => {},
+  maxTotalThrottleMs = Infinity,
+  now = () => Date.now(),
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new Error("createRetryingJsonFetcher: fetchImpl must be a function");
@@ -96,7 +135,12 @@ export function createRetryingJsonFetcher({
     serverDirectedWaits: 0,
     transientRetries: 0,
     throttleMs: 0,
+    // v1.71.0 — wall-clock spent parked on 429s (union of wait intervals),
+    // and whether the budget ran out.
+    throttleWallMs: 0,
+    budgetExhausted: false,
   };
+  let waitedUntil = 0;
 
   async function retryingJsonFetcher(url, init) {
     let attempt = 0;
@@ -104,6 +148,13 @@ export function createRetryingJsonFetcher({
     // from `attempt` so a paced run can outlast a rate-limit window that is
     // far longer than the transient-error backoff budget.
     let rateLimitWaits = 0;
+    // v1.71.0 — once the wait budget is spent, stop asking: another request
+    // would only collect another 429 (and count against the server's limit).
+    if (stats.budgetExhausted) {
+      throw new ThrottleBudgetError(
+        `rate-limit wait budget exhausted; ${url} deferred to the next run`,
+      );
+    }
     while (true) {
       let response;
       try {
@@ -170,11 +221,27 @@ export function createRetryingJsonFetcher({
         progress = `retry ${attempt}/${maxRetries}`;
       }
       if (response.status === 429) {
+        const t = now();
+        const added = Math.max(0, t + delay - Math.max(t, waitedUntil));
+        if (stats.throttleWallMs + added > maxTotalThrottleMs) {
+          if (!stats.budgetExhausted) {
+            stats.budgetExhausted = true;
+            log(
+              `[audits] rate-limit wait budget exhausted (${formatWait(stats.throttleWallMs)} already waited, ` +
+                `cap ${formatWait(maxTotalThrottleMs)}); remaining requests in this run are deferred to the next run`,
+            );
+          }
+          throw new ThrottleBudgetError(
+            `rate-limit wait budget exhausted for ${url} (deferred to the next run)`,
+          );
+        }
+        stats.throttleWallMs += added;
+        waitedUntil = Math.max(waitedUntil, t + delay);
         stats.rateLimited++;
         stats.throttleMs += delay;
       }
       log(
-        `[audits] HTTP ${response.status} from ${url}; backing off ${delay}ms (${progress})`,
+        `[audits] HTTP ${response.status} from ${url}; backing off ${formatWait(delay)} (${progress})`,
       );
       await sleep(delay);
     }

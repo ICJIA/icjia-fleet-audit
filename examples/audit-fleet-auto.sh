@@ -278,6 +278,45 @@ for s in d.get('sites', []):
 fi
 
 # ────────────────────────────────────────────────────────────────────────────
+#  v1.71.0 helpers for the two scoring stages (3.5 and 3.6).
+#
+#  scoring_sites — the roster names the scoring stages should score: every
+#  named site EXCEPT those flagged `excluded: true` (v1.69.0). An excluded
+#  site is left out of the published audit, so scoring it only spends the
+#  audit server's hourly budget — on 2026-11-04 the excluded archive alone
+#  sent ~2,750 requests and pushed the run into hour-long rate-limit waits.
+#  Its scan still runs (the roster entry and scan cache stay intact, per
+#  v1.69.0); only the scoring is skipped. Notices go to stderr so stdout
+#  stays a clean name list.
+#
+#  surface_waits — passes through only the lines worth seeing live (rate-
+#  limit backoffs and the wait-budget notice) from a scoring command whose
+#  full output goes to /tmp/filecap-*-<site>.log. Before this, a 25-minute
+#  Retry-After wait left the main transcript silent, indistinguishable from
+#  a hang.
+# ────────────────────────────────────────────────────────────────────────────
+scoring_sites() {
+  python3 -c "
+import json, sys
+with open(sys.argv[1]) as f: d = json.load(f)
+for s in d.get('sites', []):
+    name = s.get('name')
+    if not name: continue
+    if s.get('excluded') is True:
+        why = s.get('excludedReason') or 'excluded in sites.json'
+        print(f'[fleet-auto]   - skipping {name}: excluded ({why})', file=sys.stderr)
+        continue
+    print(name)
+" "$SITES_JSON"
+}
+
+surface_waits() {
+  local site="$1"
+  grep --line-buffered -E 'backing off|wait budget exhausted' \
+    | sed -u -e "s|^|[fleet-auto]     $site: |"
+}
+
+# ────────────────────────────────────────────────────────────────────────────
 #  Stage 3.5 (v1.9.0): PDF audits — score every PDF in every augmented
 #  inventory via audit.icjia.app's /api/audit-url endpoint. Each PDF gets
 #  entry.audit = { score, grade, reportUrl, ... } attached. Other file
@@ -299,12 +338,7 @@ else
   # produce dozens of "Unavailable" cells on the deployed bundle.
   # Listing only known sites keeps stale data out without forcing
   # operators to clean up the directory.
-  KNOWN_SITES=$(python3 -c "
-import json
-with open('$SITES_JSON') as f: d = json.load(f)
-for s in d.get('sites', []):
-    if s.get('name'): print(s['name'])
-" 2>/dev/null)
+  KNOWN_SITES=$(scoring_sites)
   for site in $KNOWN_SITES; do
     site_dir="$AUDITS_BASE/$site"
     [[ -d "$site_dir" ]] || continue
@@ -317,9 +351,13 @@ for s in d.get('sites', []):
     if [[ -f "$inv" ]]; then
       # v1.40.0: FILECAP_AUDITS_FORCE=1 re-scores every PDF fresh (ignores the
       # local cache AND sends force=true so audit.icjia.app bypasses its own).
-      if node "$FILECAP_BIN" audits "$inv" \
+      # v1.71.0: full output still goes to the per-site log; backoff lines
+      # are also echoed live (surface_waits). The exit status is the node
+      # command's, not the pipe's.
+      node "$FILECAP_BIN" audits "$inv" \
            ${FILECAP_AUDITS_FORCE:+--force} \
-           -o "$out" >/tmp/filecap-audit-"$site".log 2>&1; then
+           -o "$out" 2>&1 | tee /tmp/filecap-audit-"$site".log | surface_waits "$site"
+      if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
         result=$(tail -1 /tmp/filecap-audit-"$site".log)
         echo "[fleet-auto]   ✓ audits $site: $result"
       else
@@ -341,16 +379,13 @@ if [[ "${SKIP_SITE_AUDIT:-0}" == "1" ]]; then
   echo "[fleet-auto] SKIP_SITE_AUDIT=1 — skipping website accessibility scoring"
 else
   echo "[fleet-auto] Stage 3.6: running 'filecap site-audit' per site"
-  KNOWN_SITES=$(python3 -c "
-import json
-with open('$SITES_JSON') as f: d = json.load(f)
-for s in d.get('sites', []):
-    if s.get('name'): print(s['name'])
-" 2>/dev/null)
+  KNOWN_SITES=$(scoring_sites)
   for site in $KNOWN_SITES; do
     site_dir="$AUDITS_BASE/$site"
     [[ -d "$site_dir" ]] || continue
-    if node "$FILECAP_BIN" site-audit "$site" --sites-file "$SITES_JSON" >/tmp/filecap-siteaudit-"$site".log 2>&1; then
+    node "$FILECAP_BIN" site-audit "$site" --sites-file "$SITES_JSON" 2>&1 \
+      | tee /tmp/filecap-siteaudit-"$site".log | surface_waits "$site"
+    if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
       result=$(tail -1 /tmp/filecap-siteaudit-"$site".log)
       echo "[fleet-auto]   ✓ site-audit $site: $result"
     else
