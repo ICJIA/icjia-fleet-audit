@@ -153,7 +153,7 @@ As of 1.2.0: the `web-rollup` subcommand bundles the most recent scan of every s
 
 Two distribution shapes: the pipeline run from a repo clone (`node bin/filecap.js`), plus standalone bash scripts (`audit-remote.sh`, `audit-fleet.sh`) auditors curl from GitHub raw URLs. The bash scripts handle SSH preflight, rsync mirroring (for older Ubuntu servers that can't run Node 20+), and post-scan path rewriting so the resulting CSV reflects source-server paths regardless of where the scan actually ran.
 
-ESM-only. Node 20+ required. 108 test files; 1,724 tests via vitest. Source under `src/`; entrypoint `bin/filecap.js`. License: MIT.
+ESM-only. Node 20+ required. 114 test files; 1,843 tests via vitest. Source under `src/`; entrypoint `bin/filecap.js`. License: MIT.
 
 ### Architecture summary
 
